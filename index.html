@@ -65,7 +65,6 @@ em.gasolina{background:var(--vg)}em.diesel{background:var(--vd)}
 .hint{display:block;color:var(--m);font-size:.8rem;margin-top:6px}
 dialog{width:92%;max-width:460px;border:0;border-radius:16px;background:var(--c);color:var(--t);padding:16px;max-height:92vh}dialog::backdrop{background:#0009}
 #toast{position:fixed;left:12px;right:12px;bottom:calc(90px + env(safe-area-inset-bottom));max-width:616px;margin:0 auto;background:var(--t);color:var(--bg);padding:14px;border-radius:12px;text-align:center;font-weight:600;display:none;z-index:99}
-.st.oos{background:var(--bg);border-color:var(--m)}.seg button.oos{opacity:.55;border-style:dashed}
 </style></head><body>
 <main><h1>🔑 Llaves de vehículos</h1><div id="status"></div><div id="view"></div></main>
 <dialog id="dlg"></dialog><div id="toast"></div>
@@ -81,12 +80,59 @@ const REV_TYPES=['ITV','Revisión taller','Cambio de aceite','Neumáticos','Segu
 const PLACEHOLDER='¿Quién eres?';
 const MAX={ret:5,edit:5,tk:3};
 
+/* ===== PIN único con la app de Fichaje (el administrador lo activa o desactiva en Fichaje › Admin › Ajustes) =====
+   Activado: cada trabajador elige su nombre y escribe su PIN de 6 cifras de Fichaje. Las acciones se envían al
+   servidor de Fichaje, que comprueba quién es y las hace en Coches en su nombre.
+   Desactivado: Coches funciona como siempre (nombre + PIN de 4 cifras). El Admin de Coches no cambia nunca. */
+const FICHAJE_API_FIJA='https://script.google.com/macros/s/AKfycbzYlA4IpNaVlxscmk_3lNDXTpZqc6c7fsOhbl83gJZ-tcpQuJ6N5JfCRMaVXDwgnHA/exec';   /* dirección /exec del servidor de Fichaje (la de config.js de Fichaje) */
+const EMBEBIDA=/[?&]embebida=1/.test(location.search)||window.top!==window.self;
+/* Dentro de Fichaje, la sesión llega directamente de la app (postMessage); si no, de este navegador */
+const MEM={t:null,api:null};
+const CUENTA={get t(){if(MEM.t)return MEM.t;try{return localStorage.getItem('fichaje_token')}catch(e){return null}},
+  get api(){let a=MEM.api;if(!a)try{a=localStorage.getItem('fichaje_api')}catch(e){}a=a||FICHAJE_API_FIJA;return /^https:\/\//.test(a||'')?a:null}};
+let UNICO=false,YO=null,YO_MSG='';
+const fichaje=async q=>{const r=await fetch(CUENTA.api,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(q)});return r.json()};
+const quitarToken=()=>{MEM.t=null;if(EMBEBIDA)return;try{localStorage.removeItem('fichaje_token')}catch(e){}};   /* dentro de Fichaje no se toca su sesión */
+async function cuentaInit(){
+  YO=null;YO_MSG='';
+  try{UNICO=localStorage.getItem('coches_unico')==='1'}catch(e){UNICO=false}
+  if(!CUENTA.api){UNICO=false;return}
+  try{const m=await fichaje({action:'cochesModo'});UNICO=!!(m&&m.unico);try{localStorage.setItem('coches_unico',UNICO?'1':'0')}catch(e){}}catch(e){/* sin conexión: se usa el último modo conocido */}
+  if(!UNICO||!CUENTA.t)return;
+  try{const r=await fichaje({action:'cochesYo',token:CUENTA.t});
+    if(!r.ok){YO_MSG=r.error||'';if(r.codigo==='SESION'){quitarToken();YO_MSG=''}if(r.codigo==='PIN_UNICO_OFF'){UNICO=false;YO_MSG=''}return}
+    YO=r.nombre||null;YO_MSG=r.mensaje||''}
+  catch(e){YO_MSG='No se pudo comprobar tu sesión. Revisa la conexión.'}
+}
+function salirCuenta(){const t=CUENTA.t;if(t)fichaje({action:'logout',token:t}).catch(()=>{});quitarToken();YO=null;YO_MSG='';go(S.tab)}
+function gate(){
+  const v=$('#view');
+  if(CUENTA.t&&YO_MSG&&!/conexi[oó]n/i.test(YO_MSG)){
+    v.innerHTML=`<div class="card"><h2 style="margin-top:0">👤 Falta tu nombre en Coches</h2><div class="msg e">${esc(YO_MSG)}</div>${EMBEBIDA?'':'<button class="btn o" onclick="salirCuenta()">Entrar con otra persona</button>'}</div>`;return}
+  v.innerHTML=`<div class="card"><h2 style="margin-top:0">🔐 ¿Quién eres?</h2><small class="hint">Elige tu nombre y escribe tu PIN de 6 cifras: el mismo que usas para fichar.</small>
+    ${YO_MSG?`<div class="msg e">${esc(YO_MSG)}</div>`:''}
+    <label>Nombre</label><select id="lg-n"><option value="" disabled selected>${PLACEHOLDER}</option>${D.names.filter(n=>!NOPE(n)).map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join('')}</select>
+    <label>PIN</label><input id="lg-p" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6 cifras">
+    <div id="lgm"></div><button class="btn" onclick="run(this,'#lgm',entrarCuenta)">Entrar</button></div>`;
+}
+async function entrarCuenta(){
+  const n=$('#lg-n').value,p=$('#lg-p').value.trim();
+  if(!n)throw new Error('Elige tu nombre de la lista.');if(!/^\d{6}$/.test(p))throw new Error('El PIN tiene 6 cifras (el mismo de Fichaje).');
+  const r=await fichaje({action:'loginNombre',nombre:n,pin:p});if(!r.ok)throw new Error(r.error||'PIN incorrecto.');
+  try{localStorage.setItem('fichaje_token',r.token);if(!localStorage.getItem('fichaje_api'))localStorage.setItem('fichaje_api',CUENTA.api)}catch(x){}
+  await cuentaInit();go(S.tab);
+}
+
 /* ===== Capa de servicios (todo pasa por el servidor, que valida) ===== */
 const api=async(url,opt)=>{if(!/^https:\/\//.test(API_URL))throw new Error('Falta pegar la URL de Apps Script en API_URL');const r=await fetch(url,opt),j=await r.json();if(j&&j.error)throw new Error(j.error);return j};
 /* PIN personal: se recuerda en este móvil (en incógnito se olvida al cerrar). Lo comprueba siempre el servidor. */
 let PINS={};try{PINS=JSON.parse(localStorage.getItem('epins')||'{}')}catch(e){}
 const savePins=()=>{try{localStorage.setItem('epins',JSON.stringify(PINS))}catch(e){}};
 const post=async q=>{
+  if(UNICO&&YO&&q.name&&q.epin&&!q.pin){   /* acción de empleado con el PIN único: va por el servidor de Fichaje */
+    const r=await fichaje({action:'coches',token:CUENTA.t,q});
+    if(!r.ok){if(r.codigo==='SESION'){YO=null;quitarToken()}if(r.codigo==='PIN_UNICO_OFF'){UNICO=false;YO=null}throw new Error(r.error||'No se pudo completar.')}
+    return r}
   try{const r=await api(API_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(q)});
     if(q.epin&&q.name){PINS[q.name]=q.epin;savePins()}return r}
   catch(e){if(q.epin&&q.name&&/PIN de empleado|intentos con el PIN|no tiene PIN/.test(e.message)){delete PINS[q.name];savePins();document.querySelectorAll('select[data-pin]').forEach(x=>pinUI(x.id))}throw e}
@@ -144,26 +190,28 @@ async function refresh(){await load();renderStatus();VIEWS[S.tab]()}
 const curRes=v=>{const now=iso();return D.reservations.find(r=>r.veh===v&&r.start<=now&&r.end>now)};
 const fdt=s=>`${dm(s.slice(0,10))} ${s.slice(11)}`;
 /* Al coger llave: bloqueado si está reservado ahora por otra persona (el de la reserva sí puede elegirlo) */
-const blockFor=v=>{const c=curRes(v);if(!c||openLog(v))return null;const n=$('#nm')&&$('#nm').value;return n===c.name?null:c};
+/* Quién está usando la app: el usuario de Fichaje (PIN único) o el nombre elegido. Los nombres se comparan sin mayúsculas, tildes ni espacios de más */
+const mismo=(a,b)=>{const f=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim().toLowerCase();return !!f(a)&&f(a)===f(b)};
+const quien=(id='nm')=>(UNICO&&YO)?YO:(($('#'+id)&&$('#'+id).value)||'');
+const blockFor=v=>{const c=curRes(v);if(!c||openLog(v))return null;return mismo(quien(),c.name)?null:c};
 const resMsg=(v,c)=>`⚠️ ${VEH[v].n} está reservado por ${esc(c.name)} (${fdt(c.start)} – ${fdt(c.end)}). Coge el otro vehículo, o pide que cancelen esa reserva.`;
-/* Fuera de servicio (lo pone el administrador): no se puede coger ni reservar */
-const oos=v=>(D.oos||{})[v];
-const oosMsg=v=>`🚫 El ${VEH[v].n} está fuera de servicio (${esc(oos(v).reason)}). No se puede usar hasta que el administrador lo habilite.`;
-const vehBtns=lock=>`<div class="seg">${Object.entries(VEH).map(([k,v])=>{const o=lock&&oos(k)&&!openLog(k),c=!o&&lock===1&&blockFor(k);return `<button type="button" data-v="${k}" class="${S.veh===k&&!c&&!o?'on':''} ${c?'rsv':''} ${o?'oos':''}" onclick="pick('${k}'${lock?','+lock:''})">${v.i} ${v.n}${o?'<small>🚫 Fuera de servicio</small>':c?'<small>🟠 Reservado</small>':''}</button>`}).join('')}</div>`;
+const vehBtns=lock=>`<div class="seg">${Object.entries(VEH).map(([k,v])=>{const c=lock&&blockFor(k);return `<button type="button" data-v="${k}" class="${S.veh===k&&!c?'on':''} ${c?'rsv':''}" onclick="pick('${k}'${lock?',1':''})">${v.i} ${v.n}${c?'<small>🟠 Reservado</small>':''}</button>`}).join('')}</div>`;
 function lockVeh(){if($('#vsel'))$('#vsel').innerHTML=vehBtns(1)}
 function pick(v,lock){
-  if(lock){const m=lock===1?'#om':'#rm';if(oos(v)&&!openLog(v)){msg(m,oosMsg(v));return}const c=lock===1&&blockFor(v);if(c){msg(m,resMsg(v,c));return}if($(m))$(m).innerHTML=''}
+  if(lock){const c=blockFor(v);if(c){msg('#om',resMsg(v,c));return}if($('#om'))$('#om').innerHTML=''}
   S.veh=v;document.querySelectorAll('.seg button[data-v]').forEach(b=>b.classList.toggle('on',b.dataset.v===v));if(S.onPick)S.onPick()}
 /* Desplegable de empleado: "¿Quién eres?" es solo un texto de ejemplo, nunca se puede elegir */
-const nameSel=(id='nm')=>`<select id="${id}" required data-pin onchange="pinUI('${id}')"><option value="" disabled selected>${PLACEHOLDER}</option>${D.names.filter(n=>!NOPE(n)).map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join('')}</select><div id="${id}-p"></div>`;
+const nameSel=(id='nm')=>(UNICO&&YO)?`<select id="${id}" data-pin style="display:none"><option value="${esc(YO)}" selected>${esc(YO)}</option></select><div class="it" style="margin-top:4px">👤 <b>${esc(YO)}</b>${EMBEBIDA?'':' <small class="hint" style="margin:0 0 0 6px"><a href="#" onclick="event.preventDefault();salirCuenta()">No soy yo</a></small>'}</div><div id="${id}-p"></div>`:`<select id="${id}" required data-pin onchange="pinUI('${id}')"><option value="" disabled selected>${PLACEHOLDER}</option>${D.names.filter(n=>!NOPE(n)).map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join('')}</select><div id="${id}-p"></div>`;
 function pinUI(id){
   const sel=$('#'+id),b=$('#'+id+'-p');if(!sel||!b)return;const n=sel.value;
+  if(UNICO&&YO){b.innerHTML='';return}
   if(!n){b.innerHTML='';return}
   b.innerHTML=PINS[n]?`<small class="hint">🔒 PIN de ${esc(n)} guardado en este móvil · <a href="#" onclick="event.preventDefault();delete PINS['${esc(n).replace(/'/g,"\\'")}'];savePins();pinUI('${id}')">No soy ${esc(n)}</a></small>`
     :`<input type="password" id="${id}-pin" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="Tu PIN personal (4 cifras)" style="margin-top:6px"><small class="hint">Se guardará en este móvil para la próxima vez.</small>`;
 }
 /* Nombre + PIN de quien hace la acción */
 function auth(id){
+  if(UNICO&&YO)return {name:getName(id),epin:'cuenta'};   /* el PIN interno lo pone el servidor de Fichaje */
   const name=getName(id),i=$('#'+id+'-pin'),p=PINS[name]||(i?i.value.trim():'');
   if(!/^\d{4}$/.test(p)){if(i)i.focus();throw new Error(`Escribe el PIN personal de ${name} (4 cifras).`)}
   return {name,epin:p};
@@ -186,7 +234,6 @@ function renderStatus(){
     const l=openLog(k);
     if(l){const lm=l.eta&&l.eta<now?Math.round((NOW()-isoOf(l.eta))/6e4):0,until=l.eta?(l.eta.slice(0,10)===now.slice(0,10)?`hasta las ${l.eta.slice(11)}`:`hasta el ${fmt(l.eta)}`):'';
       return `<div class="st ko"><span class="ic">🔴</span><div><b>${v.n}: En uso por ${esc(l.name)} ${until}</b><small>Desde ${fmt(l.out)} · ${l.kmStart} km</small>${fuelHTML(k,1)}${lm?`<span class="tag red">⏰ Retrasado ${lm<60?lm+' min':Math.floor(lm/60)+' h '+(lm%60)+' min'}</span>`:''}<div style="margin-top:8px"><button class="btn s m" onclick="openExt('${k}')">⏱️ ${l.eta?'Ampliar devolución':'Indicar devolución'}</button></div></div></div>`}
-    if(oos(k))return `<div class="st oos"><span class="ic">🚫</span><div><b>${v.n}: Fuera de servicio</b><small>${esc(oos(k).reason)} · desde ${fmt(oos(k).since)}</small><span class="tag red">No se puede coger ni reservar</span></div></div>`;
     const c=curRes(k);
     if(c)return `<div class="st rs"><span class="ic">🟠</span><div><b>${v.n}: Reservado por ${esc(c.name)}</b><small>Ahora, hasta ${c.end.slice(0,10)===now.slice(0,10)?'las '+c.end.slice(11):fmt(c.end)} · solo puede cogerlo ${esc(c.name)}</small>${fuelHTML(k)}</div></div>`;
     const nx=D.reservations.filter(r=>r.veh===k&&r.end>now).sort((a,b)=>a.start.localeCompare(b.start))[0];
@@ -206,10 +253,11 @@ function pedirCancel(id){
   <div id="cmot" style="display:none"><label>Motivo (opcional)</label><textarea id="cr" rows="2" maxlength="300" placeholder="Necesito el coche, cambio de hora…"></textarea></div>
   <div id="cm"></div><button class="btn" id="cbtn" onclick="run(this,'#cm',()=>enviarCancel('${id}'))">Cancelar reserva</button>
   <button class="btn o" onclick="$('#dlg').close()">Cerrar</button>`;
-  $('#cn').addEventListener('change',()=>{const own=$('#cn').value===r.name;
+  $('#cn').addEventListener('change',()=>{const own=mismo(quien('cn'),r.name);
     $('#cmot').style.display=own?'none':'block';
     $('#cbtn').textContent=own?'Cancelar mi reserva':'Pedir cancelación al administrador';
     $('#cinfo').textContent=own?'Es tu reserva: se cancela al momento y el coche queda libre.':`Esta reserva es de ${r.name}: solo puede cancelarla ${r.name} o el administrador. Se abrirá tu correo con la petición ya escrita para el administrador.`});
+  if(UNICO&&YO)$('#cn').dispatchEvent(new Event('change'));   /* con PIN único ya se sabe quién es */
   if(!$('#dlg').open)$('#dlg').showModal();
 }
 async function enviarCancel(id){
@@ -284,18 +332,17 @@ function drawCal(){$('#cal').innerHTML=calHTML()}
 function calNav(n){S.wo=Math.min(0,Math.max(-8,S.wo+n));drawCal()}
 function selDay(s){S.wo=0;S.sel=s;$('#rd').value=s;$('#rd2').value=s;drawCal();$('#nuevo').scrollIntoView({behavior:'smooth',block:'start'})}
 function viewReservar(){
-  const now=iso(),t=now.slice(0,10),lim=addD(t,MAXD);if(!S.sel||!okDay(S.sel))S.sel=firstOk();if(oos(S.veh)){const o=Object.keys(VEH).find(k=>!oos(k));if(o)S.veh=o}
+  const now=iso(),t=now.slice(0,10),lim=addD(t,MAXD);if(!S.sel||!okDay(S.sel))S.sel=firstOk();
   $('#view').innerHTML=`<div class="card"><div id="cal"></div></div>
   <div class="card"><h2 style="margin-top:0">Próximas reservas</h2><div id="agl">${agenda()}</div></div>
   <div class="card" id="nuevo"><h2 style="margin-top:0">Nueva reserva</h2><small style="color:var(--m)">De lunes a viernes laborables, hasta ${MAXD} días vista (hasta el ${dm(lim)}). Empezar entre 8:00 y 17:30; devolver como tarde a las 20:00.</small>
-  <label>Vehículo</label>${vehBtns(2)}<label>Empleado</label>${nameSel()}
+  <label>Vehículo</label>${vehBtns()}<label>Empleado</label>${nameSel()}
   <div class="row"><div><label>Día de inicio</label><input type="date" id="rd" value="${S.sel}" min="${t}" max="${lim}" onchange="if($('#rd2').value<this.value)$('#rd2').value=this.value"></div><div><label>Hora de inicio</label><input type="time" id="rs" min="08:00" max="17:30" value="${S.sel===t&&now.slice(11)>H0?now.slice(11):'09:00'}"></div></div>
   <div class="row"><div><label>Día de devolución</label><input type="date" id="rd2" value="${S.sel}" min="${t}" max="${lim}"></div><div><label>Hora de devolución</label><input type="time" id="re" max="20:00"></div></div>
   <div id="rm"></div><button class="btn" onclick="run(this,'#rm',reservar)">Reservar vehículo</button></div>`;
   drawCal();
 }
 async function reservar(){
-  if(oos(S.veh))throw new Error(oosMsg(S.veh).slice(3));
   const {name,epin}=auth('nm'),d1=$('#rd').value,s=$('#rs').value,d2=$('#rd2').value,e=$('#re').value,t=ymd(NOW());
   if(!d1||!s||!d2||!e)throw new Error('Completa los días y las horas.');
   if(d2<d1)throw new Error('El día de devolución no puede ser anterior al de inicio.');
@@ -314,7 +361,8 @@ async function reservar(){
 /* ===== Llaves ===== */
 function viewLlaves(){
   S.fuel='1/2';P.ret=[];S.onPick=()=>{prefill();prefillIn();prefillEta()};
-  const bad=k=>blockFor(k)||(oos(k)&&!openLog(k));if(bad(S.veh)){const o=Object.keys(VEH).find(k=>!bad(k));if(o)S.veh=o}   /* si el elegido está reservado, se pasa al otro */
+  $('#view').innerHTML='';   /* el bloqueo se calcula con el nombre de esta vista, no con el de la anterior */
+  if(blockFor(S.veh)){const o=Object.keys(VEH).find(k=>!blockFor(k));if(o)S.veh=o}   /* si el elegido está reservado, se pasa al otro */
   const fh=horarioLlave();
   $('#view').innerHTML=`<div class="card"><h2 style="margin-top:0">Coger llave</h2>${fh?`<div class="msg e" style="margin:0 0 6px">⏰ ${fh}</div>`:''}
   <label>Vehículo</label><div id="vsel">${vehBtns(1)}</div><label>Empleado</label>${nameSel()}
@@ -332,14 +380,14 @@ function viewLlaves(){
   <label>Fotos de desperfectos (opcional, hasta ${MAX.ret})</label>${photoPicker('ret')}
   <div id="im"></div><button class="btn r" onclick="run(this,'#im',devolver)">Devolver llave ahora</button></div>`;
   $('#nm').addEventListener('change',()=>{lockVeh();prefillEta();if($('#om'))$('#om').innerHTML=''});
-  prefill();prefillIn();prefillEta();
+  lockVeh();prefill();prefillIn();prefillEta();
 }
 /* Devolución prevista: si tienes reserva, su hora de fin; si no, dentro de 1 hora (redondeado). Nunca después de la reserva de otro */
 const isoOf=s=>{const m=s.match(/\d+/g).map(Number);return new Date(m[0],m[1]-1,m[2],m[3],m[4])};
-const nextOther=(v,name,from)=>D.reservations.filter(r=>r.veh===v&&r.name!==name&&r.end>from).sort((a,b)=>a.start.localeCompare(b.start))[0];
+const nextOther=(v,name,from)=>D.reservations.filter(r=>r.veh===v&&!mismo(r.name,name)&&r.end>from).sort((a,b)=>a.start.localeCompare(b.start))[0];
 function prefillEta(){
-  const e=$('#eta');if(!e)return;const now=iso(),name=$('#nm').value,lim=addD(now.slice(0,10),MAXD)+'T23:59';
-  const mine=D.reservations.find(r=>r.veh===S.veh&&r.name===name&&r.start<=iso(new Date(NOW().getTime()+36e5))&&r.end>now);
+  const e=$('#eta');if(!e)return;const now=iso(),name=quien(),lim=addD(now.slice(0,10),MAXD)+'T23:59';
+  const mine=D.reservations.find(r=>r.veh===S.veh&&mismo(r.name,name)&&r.start<=iso(new Date(NOW().getTime()+36e5))&&r.end>now);
   let d=new Date(NOW().getTime()+36e5);d.setMinutes(Math.ceil(d.getMinutes()/15)*15,0,0);let eta=mine?mine.end:iso(d);
   if(!mine&&eta.slice(0,10)===now.slice(0,10)&&eta.slice(11)>HR)eta=now.slice(0,10)+'T'+HR;
   const o=nextOther(S.veh,name,now);if(o&&o.start>now&&o.start<eta)eta=o.start;
@@ -364,7 +412,6 @@ function delPh(k,i){P[k].splice(i,1);drawPh(k)}
 async function coger(){
   const {name,epin}=auth('nm'),ks=parseInt($('#ks').value),now=iso();
   const h=horarioLlave();if(h)throw new Error(h);
-  if(oos(S.veh)&&!openLog(S.veh))throw new Error(oosMsg(S.veh).slice(3));
   if(isNaN(ks))throw new Error('Indica los kilómetros iniciales.');
   const lr=lastRet(S.veh);
   if(lr&&lr.kmEnd!=null&&ks<lr.kmEnd)throw new Error(`Los km iniciales no pueden ser menores que los últimos registrados (${lr.kmEnd}).`);
@@ -447,7 +494,6 @@ function viewAdmin(){
   const logs=[...A.logs].sort((a,b)=>b.out.localeCompare(a.out)),open=logs.filter(l=>!l.end),t=ymd(NOW());
   const fuels=[...A.refuels].sort((a,b)=>b.date.localeCompare(a.date));
   $('#view').innerHTML=`<div class="card"><h2 style="margin-top:0">Coches en uso</h2>${open.length?open.map(l=>`<div class="it"><div><b>${VEH[l.veh].i} ${VEH[l.veh].n} · ${esc(l.name)}</b><small>Desde ${fmt(l.out)} · ${l.kmStart} km</small></div><button class="btn s" onclick="openEdit('${l.id}')">Gestionar / forzar devolución</button></div>`).join(''):'<small>Todos los coches están disponibles.</small>'}</div>
-  <h2>🚫 Fuera de servicio</h2><div class="card"><small class="hint" style="margin-top:0">Pinchazo, avería, taller… Mientras esté así, nadie puede coger ni reservar ese vehículo.</small>${Object.entries(VEH).map(([k,v])=>oos(k)?`<div class="it"><div><b>${v.i} ${v.n}: fuera de servicio</b><small>${esc(oos(k).reason)} · desde ${fmt(oos(k).since)}</small></div><button class="btn s ok" onclick="act({a:'clearOos',veh:'${k}'},'✅ ${v.n} vuelve a estar disponible','¿Volver a habilitar el ${v.n}?')">✅ Habilitar</button></div>`:`<div class="it"><div style="flex:1"><b>${v.i} ${v.n}: en servicio</b><input id="oos-${k}" maxlength="100" placeholder="Motivo: pinchazo, avería…" style="margin-top:6px"></div><button class="btn s" onclick="setOos('${k}')">🚫 Bloquear</button></div>`).join('')}</div>
   <h2>🔧 Revisiones</h2><div class="card">${revList()}
   <div style="border-top:1px solid var(--b);margin-top:10px;padding-top:4px">
   <div class="row"><div><label>Vehículo</label><select id="rv">${Object.entries(VEH).map(([k,v])=>`<option value="${k}">${v.n}</option>`).join('')}</select></div><div><label>Tipo</label><select id="rt">${REV_TYPES.map(x=>`<option>${x}</option>`).join('')}</select></div></div>
@@ -480,7 +526,6 @@ async function addRev(){
 }
 async function addHol(){const date=$('#hd').value;if(!date)throw new Error('Indica la fecha.');const r=await admin({a:'addHoliday',date,hname:$('#hn').value});toast(r.affected?`✅ Festivo añadido. ⚠️ Hay ${r.affected} reserva(s) ese día: revísalas en Reservas.`:'✅ Festivo añadido');await refresh()}
 async function savePinsAdm(){const pins={};for(const i of document.querySelectorAll('.epin')){if(!/^\d{4}$/.test(i.value.trim()))throw new Error(`El PIN de ${i.dataset.n} tiene que tener 4 cifras.`);pins[i.dataset.n]=i.value.trim()}await admin({a:'setPins',pins});toast('✅ PINs guardados');await refresh()}
-async function setOos(k){const reason=$('#oos-'+k).value.trim();if(!reason){toast('⚠️ Indica el motivo');return}if(!confirm(`¿Poner el ${VEH[k].n} fuera de servicio? Nadie podrá cogerlo ni reservarlo hasta que lo habilites.`)||S.busy)return;S.busy=true;try{const r=await admin({a:'setOos',veh:k,reason});toast(r.affected?`🚫 ${VEH[k].n} bloqueado. ⚠️ Tiene ${r.affected} reserva(s) pendiente(s): avisa o cancélalas en Reservas.`:`🚫 ${VEH[k].n} fuera de servicio`);await refresh()}catch(e){toast('⚠️ '+e.message)}finally{S.busy=false}}
 async function testMail(){await admin({a:'testMail'});toast(`✅ Correo de prueba enviado a ${ADMIN_MAIL}`)}
 function openEdit(id){
   const l=A.logs.find(x=>x.id===id);if(!l)return;P.edit=[];
@@ -513,7 +558,7 @@ async function go(t){
   if($('#dlg').open)$('#dlg').close();
   S.tab=VIEWS[t]?t:'llaves';S.onPick=null;document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===S.tab));
   $('#view').innerHTML='<div class="card">Cargando…</div>';
-  try{await load();renderStatus();VIEWS[S.tab]()}
+  try{await load();renderStatus();if(UNICO&&!YO&&S.tab!=='admin'){gate();return}VIEWS[S.tab]()}
   catch(e){$('#view').innerHTML=`<div class="card"><div class="msg e">⚠️ No se pudo conectar: ${esc(e.message)}</div><button class="btn" onclick="go(S.tab)">Reintentar</button></div>`}
 }
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{location.hash===('#'+b.dataset.t)?go(b.dataset.t):location.hash=b.dataset.t});
@@ -522,11 +567,21 @@ addEventListener('hashchange',()=>go(location.hash.slice(1)));
 const tick=()=>{if(!document.hidden&&!S.busy&&!$('#dlg').open)load(true).then(()=>{renderStatus();if(S.tab==='reservar'&&$('#agl')){drawCal();$('#agl').innerHTML=agenda()}}).catch(()=>{})};
 setInterval(tick,60000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()});   /* al volver a la app, se actualiza al momento */
-go(location.hash.slice(1));
+if(EMBEBIDA&&window.parent!==window){
+  let recibida=false;
+  addEventListener('message',e=>{
+    if(e.source!==window.parent||!e.data||e.data.tipo!=='fichaje-sesion')return;
+    const nuevo=String(e.data.token||''),cambia=nuevo!==(MEM.t||'');
+    MEM.t=nuevo||null;if(/^https:\/\//.test(e.data.api||''))MEM.api=e.data.api;
+    if(!recibida||cambia){recibida=true;cuentaInit().then(()=>go(location.hash.slice(1)))}
+  });
+  try{window.parent.postMessage({tipo:'coches-pide-sesion'},'*')}catch(e){}
+  setTimeout(()=>{if(!recibida){recibida=true;cuentaInit().then(()=>go(location.hash.slice(1)))}},1500);   /* por si Fichaje es una versión antigua */
+}else cuentaInit().then(()=>go(location.hash.slice(1)));
 /* ===== App instalable: aviso «Instalar en el móvil» (solo se ve en el navegador, no dentro de la app) ===== */
 (()=>{
   if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
-  if(matchMedia('(display-mode: standalone)').matches||navigator.standalone)return;   /* ya está instalada */
+  if(EMBEBIDA||matchMedia('(display-mode: standalone)').matches||navigator.standalone)return;   /* dentro de Fichaje o ya instalada */
   let no=0;try{no=+localStorage.getItem('instNo')||0}catch(e){}
   if(Date.now()-no<30*864e5)return;   /* si pulsó «Ahora no», no se vuelve a mostrar en 30 días */
   const ua=navigator.userAgent,ios=/iphone|ipad|ipod/i.test(ua)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
